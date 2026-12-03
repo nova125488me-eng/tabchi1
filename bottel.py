@@ -1,4 +1,4 @@
-import json, os, time, asyncio, httpx
+import json, os, time, asyncio, traceback, httpx
 from telethon import TelegramClient, events, errors, utils
 from telethon.sessions import StringSession
 
@@ -61,10 +61,11 @@ HELP = """📖 راهنما
 
 🧠 پاسخ خودکار
 - به زبان عادی بنویس: «برو روی حالت پاسخ خودکار»
-- «پاسخ خودکار رو فقط برای علی و مریم روشن کن»
 - «برو روی حالت متن ثابت» / «پاسخ خودکار رو خاموش کن»
+- «پاسخ خودکار رو فقط برای علی و مریم روشن کن»
 - متن جواب خودکار: ... (تغییر متن ثابت)
 - شخصیت هوشمند: ... (تغییر شخصیت AI)
+- فاصله جواب: 30 (دقیقه؛ هر نفر هر چند دقیقه یک بار جواب بگیره، 0 یعنی به همه‌ی پیام‌ها)
 - وضعیت جواب خودکار
 
 📢 تبلیغ‌گر (تبچی)
@@ -92,7 +93,7 @@ SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 settings = {
     "mode": "off",   # off = خاموش | text = متن ثابت | ai = هوشمند
     "text": "سلام 👋 الان در دسترس نیستم، به محض اینکه بتونم جواب می‌دم.",
-    "cooldown_min": 360,   # حالت متن ثابت: هر نفر هر ۶ ساعت یک بار
+    "cooldown_min": 360,   # هر نفر هر چند دقیقه یک بار جواب بگیره (0 = همیشه)
     "persona": (
         "تو دستیار هوش مصنوعیِ صاحب این اکانت تلگرام هستی و به جای او به پیام‌های دیگران جواب می‌دی. "
         "فارسی، کوتاه (حداکثر ۲ تا ۳ جمله)، مودب و دوستانه حرف بزن. "
@@ -113,8 +114,6 @@ settings = {
 last_reply = {}     # حالت متن ثابت
 chats = {}          # تاریخچه‌ی هر آدم، برای حالت هوشمند
 hits = {}           # شمارنده‌ی جواب در ساعت
-paused_until = {}   # وقتی خودت جواب دادی، تا کی AI ساکت باشه
-bot_sending = set() # چت‌هایی که الان ربات داره توشون می‌فرسته
 tab_last = {}       # آخرین زمان ارسال تبلیغ به هر گروه
 
 MODE_NAMES = {"off": "خاموش ⛔", "text": "متن ثابت ✅", "ai": "هوشمند 🧠"}
@@ -134,12 +133,16 @@ def load_settings():
             if isinstance(tab, dict):
                 settings["tab"].update(tab)
         except Exception:
-            pass
+            traceback.print_exc()
 
 
 def save_settings():
-    with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
-        json.dump(settings, f, ensure_ascii=False, indent=2)
+    try:
+        os.makedirs(os.path.dirname(SETTINGS_FILE) or ".", exist_ok=True)
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(settings, f, ensure_ascii=False, indent=2)
+    except Exception:
+        traceback.print_exc()
 
 
 load_settings()
@@ -147,6 +150,19 @@ load_settings()
 
 def who_text():
     return "، ".join(settings["allowed"]) if settings["allowed"] else "همه"
+
+
+# ---------- ارسال پیام به Saved Messages (با تلاش مجدد) ----------
+async def say(text):
+    for _ in range(3):
+        try:
+            await client.send_message("me", BOT_TAG + text)
+            return
+        except errors.FloodError as ex:
+            await asyncio.sleep(min(getattr(ex, "seconds", 3), 30))
+        except Exception:
+            traceback.print_exc()
+            await asyncio.sleep(2)
 
 
 # ---------- هوش مصنوعی ----------
@@ -157,7 +173,7 @@ async def llm(messages):
             headers={"Authorization": f"Bearer {AI_KEY}"},
             json={"model": MODEL, "messages": messages},
         )
-    return r.json()["choices"][0]["message"]["content"]
+    return r.json()["choices"][0]["message"]["content"] or ""
 
 
 async def ask_llm(text):
@@ -185,17 +201,20 @@ async def find_chat(name):
     return None
 
 
-async def say(text):
-    await client.send_message("me", BOT_TAG + text)
-
-
-async def send_as_bot(chat_id, text):
-    bot_sending.add(chat_id)
-    try:
-        await client.send_message(chat_id, text)
-    finally:
-        await asyncio.sleep(2)
-        bot_sending.discard(chat_id)
+# ---------- تشخیص سریع تغییر حالت (بدون هوش مصنوعی) ----------
+def quick_mode(t):
+    s = t.replace("\u200c", " ")
+    if len(s) > 70:
+        return None
+    if any(w in s for w in ("تبلیغ", "تبچی", "گروه", "برای", "بگو", "بفرست", "سین")):
+        return None
+    if not any(w in s for w in ("خودکار", "ثابت", "هوشمند")):
+        return None
+    if any(w in s for w in ("خاموش", "غیرفعال", "قطع", "نباشه")):
+        return "off"
+    if any(w in s for w in ("فعال", "روشن", "برو", "بذار", "حالت")):
+        return "text" if "ثابت" in s else "ai"
+    return None
 
 
 # ---------- تبلیغ‌گر (تبچی) ----------
@@ -295,110 +314,106 @@ async def tab_action(action, value=""):
 
 async def tab_loop():
     while True:
-        await asyncio.sleep(20)
-        t = settings["tab"]
-        if not t["on"] or not t["text"] or not t["groups"]:
-            continue
-        for g in list(t["groups"]):
-            now = time.time()
-            if now - tab_last.get(g["id"], 0) < t["interval_min"] * 60:
+        try:
+            await asyncio.sleep(20)
+            t = settings["tab"]
+            if not t["on"] or not t["text"] or not t["groups"]:
                 continue
-            try:
-                await client.send_message(g["id"], t["text"])
-                tab_last[g["id"]] = now
-            except errors.FloodError as ex:
-                wait = getattr(ex, "seconds", 60)
-                tab_last[g["id"]] = now + wait
-                await say(f"⏳ تلگرام محدودیت زمانی داد برای «{g['title']}»، {wait} ثانیه صبر می‌کنم")
-            except (errors.ChatWriteForbiddenError,
-                    errors.UserBannedInChannelError,
-                    errors.ChatAdminRequiredError,
-                    errors.ChannelPrivateError):
-                t["groups"] = [x for x in t["groups"] if x["id"] != g["id"]]
-                if not t["groups"]:
-                    t["on"] = False
-                save_settings()
-                await say(f"🚫 توی «{g['title']}» اجازه‌ی نوشتن ندارم (بن، محدود یا خارج شدم). از لیست حذفش کردم.")
-            except Exception as ex:
-                tab_last[g["id"]] = now
-                await say(f"خطا در تبلیغ «{g['title']}»: {ex}")
-            await asyncio.sleep(3)
+            for g in list(t["groups"]):
+                now = time.time()
+                if now - tab_last.get(g["id"], 0) < t["interval_min"] * 60:
+                    continue
+                try:
+                    await client.send_message(g["id"], t["text"])
+                    tab_last[g["id"]] = now
+                except errors.FloodError as ex:
+                    wait = getattr(ex, "seconds", 60)
+                    tab_last[g["id"]] = now + wait
+                    await say(f"⏳ تلگرام محدودیت زمانی داد برای «{g['title']}»، {wait} ثانیه صبر می‌کنم")
+                except (errors.ChatWriteForbiddenError,
+                        errors.UserBannedInChannelError,
+                        errors.ChatAdminRequiredError,
+                        errors.ChannelPrivateError):
+                    t["groups"] = [x for x in t["groups"] if x["id"] != g["id"]]
+                    if not t["groups"]:
+                        t["on"] = False
+                    save_settings()
+                    await say(f"🚫 توی «{g['title']}» اجازه‌ی نوشتن ندارم (بن، محدود یا خارج شدم). از لیست حذفش کردم.")
+                except Exception as ex:
+                    tab_last[g["id"]] = now
+                    await say(f"خطا در تبلیغ «{g['title']}»: {ex}")
+                await asyncio.sleep(3)
+        except Exception:
+            traceback.print_exc()
+            await asyncio.sleep(10)
 
 
-# ---------- جواب خودکار: وقتی کسی بهت پیام خصوصی می‌ده ----------
+# ---------- جواب خودکار: وقتی کسی بهت پیام خصوصی می‌ده (همیشه فعال) ----------
 @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
 async def auto_reply(e):
-    mode = settings["mode"]
-    if mode == "off":
-        return
-
-    sender = await e.get_sender()
-    if not sender or getattr(sender, "bot", False) or sender.id == 777000:
-        return   # بات‌ها و پیام‌های سرویس تلگرام رو جواب نده
-
-    name = " ".join(filter(None, [
-        getattr(sender, "first_name", None),
-        getattr(sender, "last_name", None),
-        getattr(sender, "username", None),
-    ]))
-    allowed = settings["allowed"]
-    if allowed and not any(a.lower() in name.lower() for a in allowed):
-        return
-
-    now = time.time()
-    if now < paused_until.get(e.chat_id, 0):
-        return   # خودت اخیراً توی این چت حرف زدی
-
-    # حالت متن ثابت
-    if mode == "text":
-        if now - last_reply.get(sender.id, 0) < settings["cooldown_min"] * 60:
-            return
-        last_reply[sender.id] = now
-        return await send_as_bot(e.chat_id, settings["text"])
-
-    # حالت هوشمند
-    if not e.raw_text:
-        return   # عکس، ویس و... رو جواب نده
-
-    stamps = [t for t in hits.get(sender.id, []) if now - t < 3600]
-    if len(stamps) >= 15:
-        return   # سقف جواب در ساعت
-    stamps.append(now)
-    hits[sender.id] = stamps
-
-    h = chats.setdefault(sender.id, [])
-    h.append({"role": "user", "content": e.raw_text})
-    del h[:-10]
-
     try:
+        mode = settings["mode"]
+        if mode == "off":
+            return
+
+        sender = await e.get_sender()
+        if not sender or getattr(sender, "bot", False) or sender.id == 777000:
+            return   # بات‌ها و پیام‌های سرویس تلگرام رو جواب نده
+
+        name = " ".join(filter(None, [
+            getattr(sender, "first_name", None),
+            getattr(sender, "last_name", None),
+            getattr(sender, "username", None),
+        ]))
+        allowed = settings["allowed"]
+        if allowed and not any(a.lower() in name.lower() for a in allowed):
+            return
+
+        now = time.time()
+
+        # حالت متن ثابت
+        if mode == "text":
+            cd = settings["cooldown_min"] * 60
+            if cd and now - last_reply.get(sender.id, 0) < cd:
+                return
+            last_reply[sender.id] = now
+            return await client.send_message(e.chat_id, settings["text"])
+
+        # حالت هوشمند
+        if not e.raw_text:
+            return   # عکس، ویس و... رو جواب نده
+
+        stamps = [x for x in hits.get(sender.id, []) if now - x < 3600]
+        if len(stamps) >= 15:
+            return   # سقف جواب در ساعت
+        stamps.append(now)
+        hits[sender.id] = stamps
+
+        h = chats.setdefault(sender.id, [])
+        h.append({"role": "user", "content": e.raw_text})
+        del h[:-10]
+
         async with client.action(e.chat_id, "typing"):
             reply = await llm([{"role": "system", "content": settings["persona"]}] + h)
+
+        reply = reply.strip()
+        if not reply:
+            return
+        h.append({"role": "assistant", "content": reply})
+        await client.send_message(e.chat_id, settings["prefix"] + reply)
+        await say(f"💬 {name}: {e.raw_text}\n↩️ {reply}")
     except Exception as ex:
-        return await say(f"خطا در جواب هوشمند: {ex}")
-
-    reply = reply.strip()
-    h.append({"role": "assistant", "content": reply})
-    await send_as_bot(e.chat_id, settings["prefix"] + reply)
-    await say(f"💬 {name}: {e.raw_text}\n↩️ {reply}")
-
-
-# ---------- اگه خودت توی یه چت پیام دادی، AI دو ساعت ساکت می‌شه ----------
-@client.on(events.NewMessage(outgoing=True, func=lambda e: e.is_private))
-async def owner_typed(e):
-    me = await client.get_me()
-    if e.chat_id == me.id or e.chat_id in bot_sending:
-        return
-    paused_until[e.chat_id] = time.time() + 2 * 3600
+        traceback.print_exc()
+        await say(f"خطا در پاسخ خودکار: {ex}")
 
 
 # ---------- دستورهای تو توی Saved Messages ----------
-@client.on(events.NewMessage(chats="me", outgoing=True))
-async def handler(e):
+async def process(e):
     global pending
-    text = e.raw_text
+    text = e.raw_text or ""
     t = text.strip()
 
-    if text.startswith(BOT_TAG):
+    if not t or text.startswith(BOT_TAG):
         return
 
     # --- راهنما ---
@@ -422,9 +437,21 @@ async def handler(e):
         save_settings()
         return await say("شخصیت جدید ذخیره شد ✅")
 
+    if t.startswith("فاصله جواب:"):
+        try:
+            n = max(0, int(float(t.split(":", 1)[1])))
+        except Exception:
+            return await say("عدد دقیقه رو بنویس، مثلاً: فاصله جواب: 30")
+        settings["cooldown_min"] = n
+        save_settings()
+        if n == 0:
+            return await say("حالا به همه‌ی پیام‌ها (متن ثابت) جواب می‌دم")
+        return await say(f"حالا هر نفر هر {n} دقیقه یک بار جواب می‌گیره")
+
     if t == "وضعیت جواب خودکار":
         return await say(
-            f"حالت: {MODE_NAMES[settings['mode']]}\nبرای: {who_text()}\n\n"
+            f"حالت: {MODE_NAMES[settings['mode']]}\nبرای: {who_text()}\n"
+            f"فاصله‌ی جواب: {settings['cooldown_min']} دقیقه\n\n"
             f"متن ثابت:\n{settings['text']}\n\nشخصیت هوشمند:\n{settings['persona']}"
         )
 
@@ -443,6 +470,16 @@ async def handler(e):
         return await say(await tab_action("set_text", t.split(":", 1)[1]))
     if t.startswith("فاصله تبلیغ:"):
         return await say(await tab_action("set_interval", t.split(":", 1)[1]))
+
+    # --- تغییر سریع حالت پاسخ خودکار (بدون هوش مصنوعی) ---
+    qm = quick_mode(t)
+    if qm:
+        settings["mode"] = qm
+        if qm != "off":
+            settings["allowed"] = []
+        save_settings()
+        extra = f"\nبرای: {who_text()}" if qm != "off" else ""
+        return await say(f"حالت پاسخ خودکار: {MODE_NAMES[qm]}{extra}")
 
     # --- تایید یا لغو ارسال ---
     if pending and t in ("✅", "بله", "y"):
@@ -504,6 +541,16 @@ async def handler(e):
         await say(act.get("text", "؟"))
 
 
+@client.on(events.NewMessage(chats="me", outgoing=True))
+async def handler(e):
+    try:
+        await process(e)
+    except Exception as ex:
+        traceback.print_exc()
+        await say(f"خطای داخلی: {ex}")
+
+
 client.start()
+client.loop.run_until_complete(say("ربات روشن شد ✅"))
 client.loop.create_task(tab_loop())
 client.run_until_disconnected()
